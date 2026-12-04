@@ -1,8 +1,10 @@
 const STEP_MS = 15 * 60_000;
-const DIP_RETAINED_PER_MILLE = 980n;
-const TRAIL_RETAINED_PER_MILLE = 980n;
-const CONTINUATION_RETURN_PER_MILLE = 1025n;
-const PROFIT_TARGET_ENABLED = false;
+const DIP_RETAINED_PER_MILLE = 995n;
+const TRAIL_RETAINED_PER_MILLE = 950n;
+const EXHAUSTION_RETURN_PER_MILLE = 1060n;
+const HARD_STOP_RETAINED_PER_MILLE = 980n;
+const WARMUP_BARS = 33;
+const COOLDOWN_BARS = 4;
 const HOLD = '{"action":"hold"}\n';
 const BUY = '{"action":"buy","pct":100}\n';
 const SELL = '{"action":"sell","pct":100}\n';
@@ -20,8 +22,6 @@ interface Position {
   asset: string;
   entry: bigint;
   peak: bigint;
-  barsHeld: number;
-  wasAboveShort: boolean;
 }
 
 const assets = new Map<string, AssetState>();
@@ -45,54 +45,36 @@ function sumCloses(history: Candle[], length: number): bigint {
   return sum;
 }
 
-function highest(history: Candle[], field: 'high' | 'close', length: number): bigint {
+function highestClose(history: Candle[], length: number): bigint {
   let result = 0n;
   for (let index = Math.max(0, history.length - length); index < history.length; index += 1) {
-    if (history[index][field] > result) result = history[index][field];
+    if (history[index].close > result) result = history[index].close;
   }
   return result;
 }
 
 function shouldExit(state: AssetState, candle: Candle): boolean {
   if (active === null) return false;
-  active.barsHeld += 1;
   if (candle.close > active.peak) active.peak = candle.close;
 
-  const shortAverage = sumCloses(state.history, 8);
-  const belowShort = candle.close * 8n < shortAverage;
-  const trendBreak = active.wasAboveShort && belowShort;
-  if (candle.close * 8n > shortAverage) active.wasAboveShort = true;
-
-  const trailingStop = candle.close * 1000n < active.peak * TRAIL_RETAINED_PER_MILLE;
-  const hardStop = candle.close * 100n < active.entry * 98n;
-  const profitTarget = PROFIT_TARGET_ENABLED && candle.close * 100n >= active.entry * 105n;
-  const timeStop = active.barsHeld >= 48;
-  return trailingStop || trendBreak || hardStop || profitTarget || timeStop;
+  const trailingStop = candle.close * 1000n <= active.peak * TRAIL_RETAINED_PER_MILLE;
+  const hardStop = candle.close * 1000n <= active.entry * HARD_STOP_RETAINED_PER_MILLE;
+  const exhaustion = state.history.length >= 9 &&
+    candle.close * 1000n >= state.history[state.history.length - 9].close * EXHAUSTION_RETURN_PER_MILLE;
+  return exhaustion || trailingStop || hardStop;
 }
 
 function canEnter(state: AssetState): boolean {
   const history = state.history;
-  if (history.length < 32 || state.barsSeen < 32) return false;
+  if (history.length < WARMUP_BARS || state.barsSeen < WARMUP_BARS) return false;
 
   const current = history[history.length - 1];
-  const shortSum = sumCloses(history, 8);
   const longSum = sumCloses(history, 32);
-  const shortAbove = shortSum * 32n > longSum * 8n;
-  const aboveShort = current.close * 8n > shortSum;
-  const aboveLong = current.close * 32n > longSum;
-  const longRising = history.length > 32 && longSum > sumCloses(history.slice(0, -1), 32);
-  const mediumTrendIntact = aboveLong || longRising;
-
-  const recentHigh = highest(history.slice(0, -1), 'high', 24);
+  const aboveLongAverage = current.close * 32n > longSum;
+  const recentHigh = highestClose(history, 24);
   const dip = current.close * 1000n <= recentHigh * DIP_RETAINED_PER_MILLE;
-  const bounce = current.close > current.open && aboveShort;
-  if (dip && bounce && mediumTrendIntact && shortAbove) return true;
-
-  if (history.length < 25) return false;
-  const priorHighClose = highest(history.slice(0, -1), 'close', 24);
-  const returnBase = history[history.length - 9].close;
-  const strongReturn = current.close * 1000n > returnBase * CONTINUATION_RETURN_PER_MILLE;
-  return current.close > priorHighClose && aboveShort && shortAbove && strongReturn;
+  const closedUp = current.close > current.open;
+  return dip && closedUp && aboveLongAverage;
 }
 
 function parseCandle(line: string): { asset: string; t: number; candle: Candle } | null {
@@ -142,10 +124,10 @@ function decide(line: string): string {
       pending = null;
     } else if (asset === pending.asset) {
       if (pending.side === 'buy') {
-        active = { asset, entry: candle.open, peak: candle.open, barsHeld: 0, wasAboveShort: false };
+        active = { asset, entry: candle.open, peak: candle.open };
       } else if (active !== null && active.asset === asset) {
         active = null;
-        state.cooldownUntil = state.barsSeen + 1 + 8;
+        state.cooldownUntil = state.barsSeen + 1 + COOLDOWN_BARS;
       }
       pending = null;
     }
